@@ -6,6 +6,8 @@
 hello spring boot
 ```
 curl http://localhost:8080/api/hello
+
+curl http://localhost:8080/actuator/health
 ```
 <br>
 jar作成
