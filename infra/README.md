@@ -1,3 +1,5 @@
+https://chatgpt.com/c/69b4ecd5-3124-83a6-8071-8b0b1df8eff7
+
 ### create-key-pair
 ```
 aws ec2 create-key-pair \

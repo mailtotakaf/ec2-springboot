@@ -193,20 +193,23 @@ Resources:
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
-          set -euxo pipefail
+          set -x
+          exec > >(tee /var/log/user-data.log | logger -t user-data ) 2>&1
 
-          dnf update -y
-          dnf install -y java-21-amazon-corretto awscli amazon-cloudwatch-agent
+          APP_RC=0
 
-          mkdir -p /opt/${AppName}
-          mkdir -p /etc/${AppName}
-          mkdir -p /var/log/${AppName}
+          dnf update -y || APP_RC=$?
+          dnf install -y java-21-amazon-corretto awscli amazon-cloudwatch-agent || APP_RC=$?
 
-          aws s3 cp s3://${JarBucket}/${JarKey} /opt/${AppName}/app.jar
+          mkdir -p /opt/${AppName} || APP_RC=$?
+          mkdir -p /etc/${AppName} || APP_RC=$?
+          mkdir -p /var/log/${AppName} || APP_RC=$?
+
+          aws s3 cp s3://${JarBucket}/${JarKey} /opt/${AppName}/app.jar || APP_RC=$?
 
           cat > /etc/${AppName}/${AppName}.env <<EOF
           SERVER_PORT=${AppPort}
-          JAVA_OPTS=-Xms256m -Xmx512m
+          JAVA_OPTS=-Xms128m -Xmx256m
           SPRING_PROFILES_ACTIVE=prod
           EOF
 
@@ -220,7 +223,7 @@ Resources:
           User=root
           WorkingDirectory=/opt/${AppName}
           EnvironmentFile=/etc/${AppName}/${AppName}.env
-          ExecStart=/usr/bin/java \$JAVA_OPTS -jar /opt/${AppName}/app.jar --server.port=\$SERVER_PORT
+          ExecStart=/usr/bin/java \$JAVA_OPTS -jar /opt/${AppName}/app.jar
           SuccessExitStatus=143
           Restart=always
           RestartSec=5
@@ -270,21 +273,24 @@ Resources:
           }
           EOF
 
-          systemctl daemon-reload
-          systemctl enable ${AppName}
-          systemctl start ${AppName}
+          systemctl daemon-reload || APP_RC=$?
+          systemctl enable ${AppName} || APP_RC=$?
+          systemctl restart ${AppName} || APP_RC=$?
+
+          sleep 10
+          systemctl status ${AppName} --no-pager || true
+          systemctl is-active ${AppName} || APP_RC=$?
 
           /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
             -a fetch-config \
             -m ec2 \
             -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json \
-            -s
+            -s || true
 
-          sleep 10
-          systemctl is-active ${AppName}
+          echo "APP_RC=$APP_RC" | tee -a /var/log/user-data.log
 
           /opt/aws/bin/cfn-signal \
-            --success true \
+            -e $APP_RC \
             --stack ${AWS::StackName} \
             --resource AppInstance \
             --region ${AWS::Region}
