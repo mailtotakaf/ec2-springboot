@@ -119,3 +119,20 @@ openssl s_client -connect api.<Your-Domain>:443 -servername api.<Your-Domain>
 ```
 https://api.comoyori.com/actuator/health
 ```
+
+====================== RDS追加
+デプロイ後の確認
+```
+# endpoint を確認
+aws cloudformation describe-stacks \
+  --stack-name springboot-ec2-api-alb \
+  --query 'Stacks[0].Outputs'
+
+aws ssm start-session --target <EC2インスタンスID>
+sudo dnf install -y postgresql17
+psql "host=<DB_ENDPOINT> port=5432 dbname=appdb user=appuser sslmode=require"
+```
+TODO:
+- DB subnet group を private subnet にする
+- DbPassword の直パラメータ渡しをやめて Secrets Manager に寄せる
+- EC2 と RDS を private 寄りに整理する

@@ -23,6 +23,34 @@ Parameters:
       - t3.micro
       - t3.small
       - t3.medium
+  DbName:
+    Type: String
+    Default: appdb
+
+  DbUsername:
+    Type: String
+    Default: appuser
+
+  DbPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    AllowedValues:
+      - db.t4g.micro
+      - db.t3.micro
+      - db.t3.small
+
+  DbAllocatedStorage:
+    Type: Number
+    Default: 20
+
+  DbPort:
+    Type: Number
+    Default: 5432
 
   AppPort:
     Type: Number
@@ -263,6 +291,9 @@ Resources:
           SERVER_PORT=${AppPort}
           JAVA_OPTS=-Xms128m -Xmx256m
           SPRING_PROFILES_ACTIVE=prod
+          SPRING_DATASOURCE_URL=jdbc:postgresql://${PostgresDb.Endpoint.Address}:${DbPort}/${DbName}
+          SPRING_DATASOURCE_USERNAME=${DbUsername}
+          SPRING_DATASOURCE_PASSWORD=${DbPassword}
           EOF
 
           cat > /etc/systemd/system/${AppName}.service <<EOF
@@ -347,6 +378,55 @@ Resources:
             --resource AppInstance \
             --region ${AWS::Region}
 
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: RDS PostgreSQL security group
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref DbPort
+          ToPort: !Ref DbPort
+          SourceSecurityGroupId: !Ref AppSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnet group for PostgreSQL
+      SubnetIds:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-db-subnet-group
+
+  PostgresDb:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: !Sub ${AWS::StackName}-postgres
+      Engine: postgres
+      EngineVersion: "17.4"
+      DBInstanceClass: !Ref DbInstanceClass
+      AllocatedStorage: !Ref DbAllocatedStorage
+      StorageType: gp3
+      DBName: !Ref DbName
+      MasterUsername: !Ref DbUsername
+      MasterUserPassword: !Ref DbPassword
+      Port: !Ref DbPort
+      VPCSecurityGroups:
+        - !Ref DbSecurityGroup
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      PubliclyAccessible: false
+      MultiAZ: false
+      BackupRetentionPeriod: 7
+      DeletionProtection: false
+      AutoMinorVersionUpgrade: true
+      StorageEncrypted: true
+      DeleteAutomatedBackups: true
+
 Outputs:
   AlbDnsName:
     Value: !GetAtt ApplicationLoadBalancer.DNSName
@@ -368,3 +448,12 @@ Outputs:
 
   HttpUrl:
     Value: !Sub http://${DomainName}
+
+  DbEndpoint:
+    Value: !GetAtt PostgresDb.Endpoint.Address
+
+  DbPortOut:
+    Value: !GetAtt PostgresDb.Endpoint.Port
+
+  JdbcUrl:
+    Value: !Sub jdbc:postgresql://${PostgresDb.Endpoint.Address}:${DbPort}/${DbName}
