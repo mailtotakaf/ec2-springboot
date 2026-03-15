@@ -1,24 +1,33 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ===== 設定 =====
+# =========================
+# 設定
+# =========================
 STACK_NAME="springboot-ec2-api-alb"
 APP_NAME="myapp"
 S3_BUCKET="tak-springboot-artifacts-20260314"
 S3_KEY="myapp/myapp.jar"
 JAR_PATH="target/demoapi-0.0.1-SNAPSHOT.jar"
-HEALTH_URL="https://api.comoyori.com/actuator/health"
+INTERNAL_HEALTH_URL="http://localhost:8080/actuator/health"
+EXTERNAL_HEALTH_URL="https://api.comoyori.com/actuator/health"
 
-# ===== 事前チェック =====
+# =========================
+# 事前チェック
+# =========================
 command -v aws >/dev/null 2>&1 || { echo "aws CLI が見つかりません"; exit 1; }
 command -v curl >/dev/null 2>&1 || { echo "curl が見つかりません"; exit 1; }
 
 if [ ! -f "./mvnw" ]; then
-  echo "./mvnw が見つかりません。プロジェクトルートで実行してください。"
+  echo "./mvnw が見つかりません。Spring Boot プロジェクトのルートで実行してください。"
   exit 1
 fi
 
-# ===== EC2 InstanceId を Stack から取得 =====
+# =========================
+# EC2 InstanceId 取得
+# =========================
+echo "==> Resolve EC2 instance from CloudFormation stack"
+
 INSTANCE_ID="$(aws cloudformation describe-stack-resources \
   --stack-name "$STACK_NAME" \
   --query "StackResources[?ResourceType=='AWS::EC2::Instance'].PhysicalResourceId" \
@@ -31,7 +40,9 @@ fi
 
 echo "InstanceId: $INSTANCE_ID"
 
-# ===== Build =====
+# =========================
+# Build
+# =========================
 echo "==> Maven build"
 ./mvnw clean package -DskipTests
 
@@ -40,26 +51,42 @@ if [ ! -f "$JAR_PATH" ]; then
   exit 1
 fi
 
-# ===== Upload =====
-echo "==> Upload to S3"
+echo "Built jar: $JAR_PATH"
+
+# =========================
+# Upload to S3
+# =========================
+echo "==> Upload jar to S3"
 aws s3 cp "$JAR_PATH" "s3://${S3_BUCKET}/${S3_KEY}"
 
-# ===== Deploy on EC2 via SSM =====
+# =========================
+# Deploy on EC2 via SSM
+# =========================
 echo "==> Refresh jar on EC2 and restart service"
+
+TMP_SSM_JSON="$(mktemp)"
+cat > "$TMP_SSM_JSON" <<EOF
+{
+  "commands": [
+    "set -e",
+    "aws s3 cp s3://${S3_BUCKET}/${S3_KEY} /opt/${APP_NAME}/app.jar",
+    "sudo systemctl restart ${APP_NAME}",
+    "timeout 120 bash -c 'until curl -fsS ${INTERNAL_HEALTH_URL} >/dev/null; do sleep 5; done'",
+    "sudo systemctl status ${APP_NAME} --no-pager",
+    "curl -fsS ${INTERNAL_HEALTH_URL}"
+  ]
+}
+EOF
 
 COMMAND_ID="$(aws ssm send-command \
   --instance-ids "$INSTANCE_ID" \
   --document-name "AWS-RunShellScript" \
   --comment "Deploy Spring Boot jar" \
-  --parameters "commands=[
-    \"set -e\",
-    \"aws s3 cp s3://${S3_BUCKET}/${S3_KEY} /opt/${APP_NAME}/app.jar\",
-    \"sudo systemctl restart ${APP_NAME}\",
-    \"ok=0; for i in {1..24}; do if curl -fsS http://localhost:8080/actuator/health >/dev/null; then ok=1; break; fi; sleep 5; done; test \\\"$ok\\\" -eq 1\",
-    \"sudo systemctl status ${APP_NAME} --no-pager\"
-  ]" \
+  --parameters "file://${TMP_SSM_JSON}" \
   --query "Command.CommandId" \
   --output text)"
+
+rm -f "$TMP_SSM_JSON"
 
 if [ -z "$COMMAND_ID" ] || [ "$COMMAND_ID" = "None" ]; then
   echo "SSM send-command に失敗しました"
@@ -68,7 +95,9 @@ fi
 
 echo "CommandId: $COMMAND_ID"
 
-# ===== SSM 完了待ち =====
+# =========================
+# Wait for SSM completion
+# =========================
 echo "==> Waiting for SSM command..."
 if ! aws ssm wait command-executed \
   --command-id "$COMMAND_ID" \
@@ -80,19 +109,19 @@ if ! aws ssm wait command-executed \
     --output json
   exit 1
 fi
-aws ssm wait command-executed \
-  --command-id "$COMMAND_ID" \
-  --instance-id "$INSTANCE_ID"
 
 echo "==> SSM command result"
 aws ssm get-command-invocation \
   --command-id "$COMMAND_ID" \
   --instance-id "$INSTANCE_ID" \
-  --query "{Status:Status,Stdout:StandardOutputContent,Stderr:StandardErrorContent}" \
+  --query "{Status:Status,StatusDetails:StatusDetails,ResponseCode:ResponseCode,Stdout:StandardOutputContent,Stderr:StandardErrorContent}" \
   --output json
 
-# ===== 外形監視 =====
+# =========================
+# External health check
+# =========================
 echo "==> External health check"
-curl -f "$HEALTH_URL"
+curl -fsS "$EXTERNAL_HEALTH_URL"
 echo
-echo "Deploy completed successfully"
+
+echo "==> Deploy completed successfully"
