@@ -1,0 +1,313 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Spring Boot on EC2 with ALB + SSM + CloudWatch Logs (EC2 remains in public subnet)
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet::Id
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet::Id
+
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: ""
+    Description: Optional EC2 KeyPair name. Leave blank to use Session Manager only.
+
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues:
+      - t3.micro
+      - t3.small
+      - t3.medium
+
+  AppPort:
+    Type: Number
+    Default: 8080
+
+  JarBucket:
+    Type: String
+
+  JarKey:
+    Type: String
+    Default: myapp/myapp.jar
+
+  AppName:
+    Type: String
+    Default: myapp
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Conditions:
+  HasKeyName: !Not [!Equals [!Ref KeyName, ""]]
+
+Resources:
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ec2/${AWS::StackName}/${AppName}
+      RetentionInDays: 14
+
+  SystemLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ec2/${AWS::StackName}/system
+      RetentionInDays: 14
+
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: AppS3ReadPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub arn:aws:s3:::${JarBucket}/${JarKey}
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${JarBucket}
+        - PolicyName: AppCfnSignalPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudformation:SignalResource
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*
+      Path: /
+
+  AppInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref AppRole
+
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: ALB security group
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: EC2 security group for Spring Boot app
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref AppPort
+          ToPort: !Ref AppPort
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub ${AWS::StackName}-alb
+      Scheme: internet-facing
+      Type: application
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+      Subnets:
+        - !Ref PublicSubnet1
+        - !Ref PublicSubnet2
+
+  AppTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${AWS::StackName}-tg
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: !Ref AppPort
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckPath: /actuator/health
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: traffic-port
+      HealthCheckIntervalSeconds: 30
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: 200-399
+      Targets:
+        - Id: !GetAtt AppInstance.InstanceId
+          Port: !Ref AppPort
+
+  AlbListenerHttp:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref AppTargetGroup
+
+  AppInstance:
+    Type: AWS::EC2::Instance
+    CreationPolicy:
+      ResourceSignal:
+        Timeout: PT15M
+        Count: 1
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref AppInstanceProfile
+      KeyName: !If [HasKeyName, !Ref KeyName, !Ref AWS::NoValue]
+      SubnetId: !Ref PublicSubnet1
+      SecurityGroupIds:
+        - !Ref AppSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-ec2
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+
+          dnf update -y
+          dnf install -y java-21-amazon-corretto awscli amazon-cloudwatch-agent
+
+          mkdir -p /opt/${AppName}
+          mkdir -p /etc/${AppName}
+          mkdir -p /var/log/${AppName}
+
+          aws s3 cp s3://${JarBucket}/${JarKey} /opt/${AppName}/app.jar
+
+          cat > /etc/${AppName}/${AppName}.env <<EOF
+          SERVER_PORT=${AppPort}
+          JAVA_OPTS=-Xms256m -Xmx512m
+          SPRING_PROFILES_ACTIVE=prod
+          EOF
+
+          cat > /etc/systemd/system/${AppName}.service <<EOF
+          [Unit]
+          Description=Spring Boot Application (${AppName})
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=root
+          WorkingDirectory=/opt/${AppName}
+          EnvironmentFile=/etc/${AppName}/${AppName}.env
+          ExecStart=/usr/bin/java \$JAVA_OPTS -jar /opt/${AppName}/app.jar --server.port=\$SERVER_PORT
+          SuccessExitStatus=143
+          Restart=always
+          RestartSec=5
+          StandardOutput=append:/var/log/${AppName}/application.log
+          StandardError=append:/var/log/${AppName}/application.log
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<EOF
+          {
+            "logs": {
+              "logs_collected": {
+                "files": {
+                  "collect_list": [
+                    {
+                      "file_path": "/var/log/${AppName}/application.log",
+                      "log_group_name": "${AppLogGroup}",
+                      "log_stream_name": "{instance_id}/application",
+                      "timezone": "UTC"
+                    },
+                    {
+                      "file_path": "/var/log/messages",
+                      "log_group_name": "${SystemLogGroup}",
+                      "log_stream_name": "{instance_id}/messages",
+                      "timezone": "UTC"
+                    }
+                  ]
+                }
+              }
+            },
+            "metrics": {
+              "append_dimensions": {
+                "InstanceId": "${!aws:InstanceId}"
+              },
+              "metrics_collected": {
+                "mem": {
+                  "measurement": ["mem_used_percent"]
+                },
+                "disk": {
+                  "measurement": ["used_percent"],
+                  "resources": ["*"]
+                }
+              }
+            }
+          }
+          EOF
+
+          systemctl daemon-reload
+          systemctl enable ${AppName}
+          systemctl start ${AppName}
+
+          /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+            -a fetch-config \
+            -m ec2 \
+            -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json \
+            -s
+
+          sleep 10
+          systemctl is-active ${AppName}
+
+          /opt/aws/bin/cfn-signal \
+            --success true \
+            --stack ${AWS::StackName} \
+            --resource AppInstance \
+            --region ${AWS::Region}
+
+  # AppTargetAttachment:
+  #   Type: AWS::ElasticLoadBalancingV2::TargetGroupAttachment
+  #   Properties:
+  #     TargetGroupArn: !Ref AppTargetGroup
+  #     TargetId: !Ref AppInstance
+  #     Port: !Ref AppPort
+
+Outputs:
+  AlbDnsName:
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+
+  AppUrl:
+    Value: !Sub http://${ApplicationLoadBalancer.DNSName}
+
+  SsmHint:
+    Value: !Sub aws ssm start-session --target ${AppInstance}
+
+  LogGroupApp:
+    Value: !Ref AppLogGroup
+
+  LogGroupSystem:
+    Value: !Ref SystemLogGroup

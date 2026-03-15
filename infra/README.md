@@ -29,6 +29,12 @@ aws cloudformation describe-stacks \
   --query 'Stacks[0].Outputs'
 ```
 ### API疎通確認(8080直公開)
+PublicIp、ApiUrl確認
+```
+aws cloudformation describe-stacks \
+  --stack-name springboot-ec2-api \
+  --query 'Stacks[0].Outputs'
+```
 ```
 curl http://<PublicIp>:8080/api/hello
 ```
@@ -51,4 +57,24 @@ app.jarあるか確認
 ls -l /opt/myapp
 ## ポート確認
 sudo ss -tulnp | grep 8080
+```
+
+==============================
+### ec2-springboot-alb-ssm-cw.yaml
+1. EC2 の 8080 を世界に公開していない
+2. 22番を開けていない
+3. CloudWatch Logs に2種類送る
+4. cfn-signal を入れている
+```
+aws cloudformation deploy \
+  --template-file ec2-springboot-alb-ssm-cw.yaml \
+  --stack-name springboot-ec2-api-alb \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides \
+    VpcId=<Your-VPC-ID> \
+    PublicSubnet1=<YourPublicSubnet1> \
+    PublicSubnet2=<YourPublicSubnet2> \
+    KeyName=<YourKeyName> \
+    JarBucket=<YourS3BucketName> \
+    JarKey=myapp/myapp.jar
 ```

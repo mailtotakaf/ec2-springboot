@@ -1,0 +1,206 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Debug minimal EC2 for Spring Boot with cfn-signal
+
+Parameters:
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Existing EC2 KeyPair name
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+
+  MyIp:
+    Type: String
+    Description: SSH allowed CIDR (example 1.2.3.4/32)
+
+  AppPort:
+    Type: Number
+    Default: 8080
+
+  JarBucket:
+    Type: String
+    Description: S3 bucket name that stores the Spring Boot jar
+
+  JarKey:
+    Type: String
+    Description: S3 object key for the Spring Boot jar
+    Default: myapp/myapp.jar
+
+  AppName:
+    Type: String
+    Default: myapp
+
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues:
+      - t3.micro
+      - t3.small
+      - t3.medium
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Debug security group for Spring Boot EC2
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref MyIp
+        - IpProtocol: tcp
+          FromPort: !Ref AppPort
+          ToPort: !Ref AppPort
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: ReadSpringBootJarFromS3
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub arn:aws:s3:::${JarBucket}/${JarKey}
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub arn:aws:s3:::${JarBucket}
+        - PolicyName: CfnSignalPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - cloudformation:SignalResource
+                Resource: !Sub arn:aws:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*
+      Path: /
+
+  AppInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref AppRole
+
+  AppElasticIp:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+
+  AppInstance:
+    Type: AWS::EC2::Instance
+    CreationPolicy:
+      ResourceSignal:
+        Timeout: PT15M
+        Count: 1
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref AppInstanceProfile
+      KeyName: !Ref KeyName
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds:
+        - !Ref AppSecurityGroup
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-ec2
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -x
+
+          exec > >(tee /var/log/user-data.log | logger -t user-data ) 2>&1
+
+          APP_RC=0
+
+          dnf update -y || APP_RC=$?
+          dnf install -y java-21-amazon-corretto awscli || APP_RC=$?
+
+          mkdir -p /opt/${AppName} || APP_RC=$?
+          mkdir -p /etc/${AppName} || APP_RC=$?
+          mkdir -p /var/log/${AppName} || APP_RC=$?
+
+          aws s3 cp s3://${JarBucket}/${JarKey} /opt/${AppName}/app.jar || APP_RC=$?
+
+          cat > /etc/${AppName}/${AppName}.env <<EOF
+          SERVER_PORT=${AppPort}
+          JAVA_OPTS=-Xms128m -Xmx256m
+          SPRING_PROFILES_ACTIVE=prod
+          EOF
+
+          cat > /etc/systemd/system/${AppName}.service <<EOF
+          [Unit]
+          Description=Spring Boot Application (${AppName})
+          After=network.target
+
+          [Service]
+          Type=simple
+          User=root
+          WorkingDirectory=/opt/${AppName}
+          EnvironmentFile=/etc/${AppName}/${AppName}.env
+          ExecStart=/usr/bin/java \$JAVA_OPTS -jar /opt/${AppName}/app.jar --server.port=\$SERVER_PORT
+          SuccessExitStatus=143
+          Restart=always
+          RestartSec=5
+          StandardOutput=append:/var/log/${AppName}/application.log
+          StandardError=append:/var/log/${AppName}/application.log
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+
+          systemctl daemon-reload || APP_RC=$?
+          systemctl enable ${AppName} || APP_RC=$?
+          systemctl start ${AppName} || APP_RC=$?
+
+          sleep 10
+
+          systemctl status ${AppName} --no-pager || true
+          systemctl is-active ${AppName} || APP_RC=$?
+
+          echo "APP_RC=$APP_RC" | tee -a /var/log/user-data.log
+
+          /opt/aws/bin/cfn-signal \
+            -e $APP_RC \
+            --stack ${AWS::StackName} \
+            --resource AppInstance \
+            --region ${AWS::Region}
+
+  AppEipAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      InstanceId: !Ref AppInstance
+      EIP: !Ref AppElasticIp
+
+Outputs:
+  PublicIp:
+    Value: !Ref AppElasticIp
+
+  ApiUrl:
+    Value: !Sub http://${AppElasticIp}:${AppPort}
+
+  SshCommand:
+    Value: !Sub ssh -i secret/tak-ec2-key.pem ec2-user@${AppElasticIp}
