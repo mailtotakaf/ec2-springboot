@@ -71,7 +71,7 @@ cat > "$TMP_SSM_JSON" <<EOF
     "set -e",
     "aws s3 cp s3://${S3_BUCKET}/${S3_KEY} /opt/${APP_NAME}/app.jar",
     "sudo systemctl restart ${APP_NAME}",
-    "timeout 120 bash -c 'until curl -fsS ${INTERNAL_HEALTH_URL} >/dev/null; do sleep 5; done'",
+    "timeout 120 bash -c 'until curl -fsS ${INTERNAL_HEALTH_URL} >/dev/null 2>/dev/null; do sleep 5; done'",
     "sudo systemctl status ${APP_NAME} --no-pager",
     "curl -fsS ${INTERNAL_HEALTH_URL}"
   ]
