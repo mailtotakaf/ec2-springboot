@@ -110,19 +110,6 @@ Resources:
       Roles:
         - !Ref AppRole
 
-  # AlbSecurityGroup:
-  #   Type: AWS::EC2::SecurityGroup
-  #   Properties:
-  #     GroupDescription: ALB security group
-  #     VpcId: !Ref VpcId
-  #     SecurityGroupIngress:
-  #       - IpProtocol: tcp
-  #         FromPort: 80
-  #         ToPort: 80
-  #         CidrIp: 0.0.0.0/0
-  #     SecurityGroupEgress:
-  #       - IpProtocol: -1
-  #         CidrIp: 0.0.0.0/0
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
@@ -189,15 +176,6 @@ Resources:
         - Id: !GetAtt AppInstance.InstanceId
           Port: !Ref AppPort
 
-  # AlbListenerHttp:
-  #   Type: AWS::ElasticLoadBalancingV2::Listener
-  #   Properties:
-  #     LoadBalancerArn: !Ref ApplicationLoadBalancer
-  #     Port: 80
-  #     Protocol: HTTP
-  #     DefaultActions:
-  #       - Type: forward
-  #         TargetGroupArn: !Ref AppTargetGroup
   AppCertificate:
     Type: AWS::CertificateManager::Certificate
     Properties:
@@ -368,13 +346,6 @@ Resources:
             --stack ${AWS::StackName} \
             --resource AppInstance \
             --region ${AWS::Region}
-
-  # AppTargetAttachment:
-  #   Type: AWS::ElasticLoadBalancingV2::TargetGroupAttachment
-  #   Properties:
-  #     TargetGroupArn: !Ref AppTargetGroup
-  #     TargetId: !Ref AppInstance
-  #     Port: !Ref AppPort
 
 Outputs:
   AlbDnsName:
