@@ -6,40 +6,8 @@ aws ec2 create-key-pair \
   --key-name tak-ec2-key \
   --query 'KeyMaterial' \
   --output text > tak-ec2-key.pem
-
-chmod 400 tak-ec2-key.pem
 ```
 
-### デプロイ
-```
-aws cloudformation deploy \
-  --template-file ec2-springboot.yaml \
-  --stack-name springboot-ec2-api \
-  --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides \
-    KeyName=your-keypair \
-    VpcId=vpc-xxxxxxxx \
-    SubnetId=subnet-xxxxxxxx \
-    MyIp=YOUR_GLOBAL_IP/32 \
-    JarBucket=your-bucket \
-    JarKey=myapp/myapp.jar
-```
-### デプロイ確認
-```
-aws cloudformation describe-stacks \
-  --stack-name springboot-ec2-api \
-  --query 'Stacks[0].Outputs'
-```
-### API疎通確認(8080直公開)
-PublicIp、ApiUrl確認
-```
-aws cloudformation describe-stacks \
-  --stack-name springboot-ec2-api \
-  --query 'Stacks[0].Outputs'
-```
-```
-curl http://<PublicIp>:8080/api/hello
-```
 秘密鍵600にする
 ```
 mkdir -p ~/.ssh
@@ -63,10 +31,6 @@ sudo ss -tulnp | grep 8080
 
 ==============================
 ### ec2-springboot-alb-ssm-cw.yaml
-1. EC2 の 8080 を世界に公開していない
-2. 22番を開けていない
-3. CloudWatch Logs に2種類送る
-4. cfn-signal を入れている
 ```
 aws cloudformation deploy \
   --template-file ec2-springboot-alb-ssm-cw.yaml \
@@ -90,33 +54,11 @@ sudo systemctl status myapp
 sudo journalctl -u myapp -n 50 --no-pager
 # アプリログ
 sudo tail -n 100 /var/log/myapp/application.log
-# localhost 健康確認
+# 中から確認
 curl http://localhost:8080/actuator/health
-
 # 外から確認（HTTPS）
 curl https://api.<Your-Domain>.com/actuator/health
-```
-===========更新
-中から確認
-```
-aws ssm start-session --target <EC2インスタンスID>
-
-sudo systemctl status myapp
-
-sudo journalctl -u myapp -n 50 --no-pager
-sudo tail -n 100 /var/log/myapp/application.log
-curl http://localhost:8080/actuator/health
-```
-外から確認
-```
-curl https://api.<Your-Domain>/actuator/health
-curl -I http://api.<Your-Domain>
-curl -I https://api.<Your-Domain>
-dig api.<Your-Domain>
-openssl s_client -connect api.<Your-Domain>:443 -servername api.<Your-Domain>
-```
-ブラウザで
-```
+# ブラウザで
 https://api.comoyori.com/actuator/health
 ```
 
@@ -136,3 +78,42 @@ TODO:
 - DB subnet group を private subnet にする
 - DbPassword の直パラメータ渡しをやめて Secrets Manager に寄せる
 - EC2 と RDS を private 寄りに整理する
+
+=============Flyway追加
+```
+aws cloudformation deploy \
+  --template-file ec2-springboot-alb-ssm-cw.yaml \
+  --stack-name springboot-ec2-api-alb \
+  --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides \
+    VpcId=<Your-VPC-ID> \
+    PublicSubnet1=<Your-> \
+    PublicSubnet2=<Your-> \
+    KeyName=tak-ec2-key \
+    JarBucket=<Your-> \
+    JarKey=myapp/myapp.jar \
+    DomainName=api.<Your->.com \
+    HostedZoneId=<Your-> \
+    DbName=appdb \
+    DbUsername=appuser \
+    DbPassword='<Your->' \
+    DbInstanceClass=db.t4g.micro
+
+
+./mvnw clean package -DskipTests
+aws s3 cp target/demoapi-0.0.1-SNAPSHOT.jar s3://<Your->-20260314/myapp/myapp.jar
+
+aws ssm start-session --target <Your->
+
+sudo journalctl -u myapp -n 100 --no-pager
+
+
+sudo dnf install -y postgresql17
+psql "host=<Your->.ap-northeast-1.rds.amazonaws.com port=5432 dbname=appdb user=appuser sslmode=require"
+
+aws s3 cp s3://${JarBucket}/${JarKey} /opt/myapp/app.jar
+
+sudo tail -n 100 /var/log/myapp/application.log
+
+curl http://localhost:8080/db-check
+```
