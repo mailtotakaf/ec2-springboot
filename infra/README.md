@@ -80,3 +80,42 @@ aws cloudformation deploy \
     JarBucket=<YourS3BucketName> \
     JarKey=myapp/myapp.jar
 ```
+
+```
+aws ssm start-session --target <EC2インスタンスID>
+
+# 入ったら
+sudo systemctl status myapp
+# ログ確認
+sudo journalctl -u myapp -n 50 --no-pager
+# アプリログ
+sudo tail -n 100 /var/log/myapp/application.log
+# localhost 健康確認
+curl http://localhost:8080/actuator/health
+
+# 外から確認（HTTPS）
+curl https://api.<Your-Domain>.com/actuator/health
+```
+===========更新
+中から確認
+```
+aws ssm start-session --target <EC2インスタンスID>
+
+sudo systemctl status myapp
+
+sudo journalctl -u myapp -n 50 --no-pager
+sudo tail -n 100 /var/log/myapp/application.log
+curl http://localhost:8080/actuator/health
+```
+外から確認
+```
+curl https://api.<Your-Domain>/actuator/health
+curl -I http://api.<Your-Domain>
+curl -I https://api.<Your-Domain>
+dig api.<Your-Domain>
+openssl s_client -connect api.<Your-Domain>:443 -servername api.<Your-Domain>
+```
+ブラウザで
+```
+https://api.comoyori.com/actuator/health
+```
